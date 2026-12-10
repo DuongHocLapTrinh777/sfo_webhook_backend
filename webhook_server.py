@@ -7,29 +7,37 @@ import os
 import re
 import sqlite3
 import threading
-import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+try:
+    import psycopg
+    from psycopg.rows import dict_row
+except ImportError:
+    psycopg = None
+    dict_row = None
+
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8080"))
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 DB_PATH = Path(os.environ.get("SFO_PAY_DB", "orders.sqlite3"))
 
-# Secret signed token sent to client app to verify server response integrity
 APP_SIGN_SECRET = os.environ.get("SFO_APP_SECRET", "CHANGE-THIS-APP-SECRET-2026").encode("utf-8")
-
-# Optional webhook auth token (if provider sends Authorization: Bearer <token> or ?token=<token>)
 WEBHOOK_TOKEN = os.environ.get("SFO_WEBHOOK_TOKEN", "")
-
 REQUIRED_AMOUNT = int(os.environ.get("SFO_REQUIRED_AMOUNT", "20000"))
 ORDER_REGEX = re.compile(r"SFO-[A-Z0-9]{4,12}", re.IGNORECASE)
 
 DB_LOCK = threading.Lock()
+USE_POSTGRES = bool(DATABASE_URL and psycopg is not None)
 
 
-def get_conn() -> sqlite3.Connection:
+def get_pg_conn():
+    return psycopg.connect(DATABASE_URL, row_factory=dict_row)
+
+
+def get_sqlite_conn() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn
@@ -37,42 +45,80 @@ def get_conn() -> sqlite3.Connection:
 
 def init_db() -> None:
     with DB_LOCK:
-        with get_conn() as conn:
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS orders (
-                    order_code TEXT PRIMARY KEY,
-                    status TEXT NOT NULL DEFAULT 'PENDING',
-                    amount INTEGER NOT NULL DEFAULT 20000,
-                    created_at TEXT NOT NULL,
-                    paid_at TEXT
-                )
-            """)
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS webhook_logs (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    received_at TEXT NOT NULL,
-                    matched_order TEXT,
-                    amount INTEGER,
-                    raw_payload TEXT NOT NULL
-                )
-            """)
-            conn.commit()
+        if USE_POSTGRES:
+            with get_pg_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("""
+                        CREATE TABLE IF NOT EXISTS orders (
+                            order_code TEXT PRIMARY KEY,
+                            status TEXT NOT NULL DEFAULT 'PENDING',
+                            amount INTEGER NOT NULL DEFAULT 20000,
+                            created_at TEXT NOT NULL,
+                            paid_at TEXT
+                        )
+                    """)
+                    cur.execute("""
+                        CREATE TABLE IF NOT EXISTS webhook_logs (
+                            id SERIAL PRIMARY KEY,
+                            received_at TEXT NOT NULL,
+                            matched_order TEXT,
+                            amount INTEGER,
+                            raw_payload TEXT NOT NULL
+                        )
+                    """)
+                conn.commit()
+        else:
+            with get_sqlite_conn() as conn:
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS orders (
+                        order_code TEXT PRIMARY KEY,
+                        status TEXT NOT NULL DEFAULT 'PENDING',
+                        amount INTEGER NOT NULL DEFAULT 20000,
+                        created_at TEXT NOT NULL,
+                        paid_at TEXT
+                    )
+                """)
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS webhook_logs (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        received_at TEXT NOT NULL,
+                        matched_order TEXT,
+                        amount INTEGER,
+                        raw_payload TEXT NOT NULL
+                    )
+                """)
+                conn.commit()
 
 
 def ensure_order(order_code: str, amount: int = REQUIRED_AMOUNT) -> dict:
     code = order_code.strip().upper()
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     with DB_LOCK:
-        with get_conn() as conn:
-            row = conn.execute("SELECT * FROM orders WHERE order_code = ?", (code,)).fetchone()
-            if row is None:
-                conn.execute(
-                    "INSERT INTO orders(order_code, status, amount, created_at) VALUES (?, 'PENDING', ?, ?)",
-                    (code, amount, now),
-                )
+        if USE_POSTGRES:
+            with get_pg_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT * FROM orders WHERE order_code = %s", (code,))
+                    row = cur.fetchone()
+                    if row is None:
+                        cur.execute(
+                            "INSERT INTO orders(order_code, status, amount, created_at) VALUES (%s, 'PENDING', %s, %s)",
+                            (code, amount, now),
+                        )
+                        cur.execute("SELECT * FROM orders WHERE order_code = %s", (code,))
+                        row = cur.fetchone()
                 conn.commit()
+                return dict(row)
+        else:
+            with get_sqlite_conn() as conn:
                 row = conn.execute("SELECT * FROM orders WHERE order_code = ?", (code,)).fetchone()
-            return dict(row)
+                if row is None:
+                    conn.execute(
+                        "INSERT INTO orders(order_code, status, amount, created_at) VALUES (?, 'PENDING', ?, ?)",
+                        (code, amount, now),
+                    )
+                    conn.commit()
+                    row = conn.execute("SELECT * FROM orders WHERE order_code = ?", (code,)).fetchone()
+                return dict(row)
 
 
 def mark_order_paid(order_code: str, amount: int) -> dict:
@@ -80,25 +126,46 @@ def mark_order_paid(order_code: str, amount: int) -> dict:
     ensure_order(code, amount=REQUIRED_AMOUNT)
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     with DB_LOCK:
-        with get_conn() as conn:
-            conn.execute(
-                "UPDATE orders SET status = 'PAID', amount = ?, paid_at = COALESCE(paid_at, ?) WHERE order_code = ?",
-                (amount, now, code),
-            )
-            conn.commit()
-            row = conn.execute("SELECT * FROM orders WHERE order_code = ?", (code,)).fetchone()
-            return dict(row)
+        if USE_POSTGRES:
+            with get_pg_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE orders SET status = 'PAID', amount = %s, paid_at = COALESCE(paid_at, %s) WHERE order_code = %s",
+                        (amount, now, code),
+                    )
+                    cur.execute("SELECT * FROM orders WHERE order_code = %s", (code,))
+                    row = cur.fetchone()
+                conn.commit()
+                return dict(row)
+        else:
+            with get_sqlite_conn() as conn:
+                conn.execute(
+                    "UPDATE orders SET status = 'PAID', amount = ?, paid_at = COALESCE(paid_at, ?) WHERE order_code = ?",
+                    (amount, now, code),
+                )
+                conn.commit()
+                row = conn.execute("SELECT * FROM orders WHERE order_code = ?", (code,)).fetchone()
+                return dict(row)
 
 
 def log_webhook(matched_order: str | None, amount: int | None, raw_payload: str) -> None:
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     with DB_LOCK:
-        with get_conn() as conn:
-            conn.execute(
-                "INSERT INTO webhook_logs(received_at, matched_order, amount, raw_payload) VALUES (?, ?, ?, ?)",
-                (now, matched_order, amount, raw_payload[:8000]),
-            )
-            conn.commit()
+        if USE_POSTGRES:
+            with get_pg_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO webhook_logs(received_at, matched_order, amount, raw_payload) VALUES (%s, %s, %s, %s)",
+                        (now, matched_order, amount, raw_payload[:8000]),
+                    )
+                conn.commit()
+        else:
+            with get_sqlite_conn() as conn:
+                conn.execute(
+                    "INSERT INTO webhook_logs(received_at, matched_order, amount, raw_payload) VALUES (?, ?, ?, ?)",
+                    (now, matched_order, amount, raw_payload[:8000]),
+                )
+                conn.commit()
 
 
 def sign_order_status(order_code: str, status: str) -> str:
@@ -114,7 +181,6 @@ def extract_order_code(text: str) -> str | None:
 
 
 def extract_amount_and_content(payload: dict) -> tuple[int, str]:
-    """Normalize common Vietnamese bank-webhook payload formats (SePay, Casso, generic JSON)."""
     amount = 0
     content_parts: list[str] = []
 
@@ -126,7 +192,6 @@ def extract_amount_and_content(payload: dict) -> tuple[int, str]:
             except (TypeError, ValueError):
                 pass
 
-    # Casso often nests transactions in data: [...]
     data_list = payload.get("data")
     if isinstance(data_list, list) and data_list:
         first = data_list[0] if isinstance(data_list[0], dict) else {}
@@ -192,7 +257,15 @@ class Handler(BaseHTTPRequestHandler):
         qs = parse_qs(parsed.query)
 
         if parsed.path == "/health":
-            self._send_json(200, {"ok": True, "service": "sfo-payment-webhook", "required_amount": REQUIRED_AMOUNT})
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "service": "sfo-payment-webhook",
+                    "db": "postgres" if USE_POSTGRES else "sqlite",
+                    "required_amount": REQUIRED_AMOUNT,
+                },
+            )
             return
 
         if parsed.path == "/check-order":
@@ -218,17 +291,25 @@ class Handler(BaseHTTPRequestHandler):
 
         if parsed.path == "/admin":
             with DB_LOCK:
-                with get_conn() as conn:
-                    orders = [dict(r) for r in conn.execute("SELECT * FROM orders ORDER BY created_at DESC LIMIT 30").fetchall()]
-                    logs = [dict(r) for r in conn.execute("SELECT * FROM webhook_logs ORDER BY id DESC LIMIT 20").fetchall()]
+                if USE_POSTGRES:
+                    with get_pg_conn() as conn:
+                        with conn.cursor() as cur:
+                            cur.execute("SELECT * FROM orders ORDER BY created_at DESC LIMIT 30")
+                            orders = [dict(r) for r in cur.fetchall()]
+                            cur.execute("SELECT * FROM webhook_logs ORDER BY id DESC LIMIT 20")
+                            logs = [dict(r) for r in cur.fetchall()]
+                else:
+                    with get_sqlite_conn() as conn:
+                        orders = [dict(r) for r in conn.execute("SELECT * FROM orders ORDER BY created_at DESC LIMIT 30").fetchall()]
+                        logs = [dict(r) for r in conn.execute("SELECT * FROM webhook_logs ORDER BY id DESC LIMIT 20").fetchall()]
 
             rows_html = ""
             for o in orders:
                 badge = "PAID" if o["status"] == "PAID" else "PENDING"
                 btn = (
-                    f"<form method=\x27POST\x27 action=\x27/simulate-pay\x27 style=\x27display:inline\x27>"
-                    f"<input type=\x27hidden\x27 name=\x27order_code\x27 value=\x27{o['order_code']}\x27/>"
-                    f"<button type=\x27submit\x27>Giả lập nhận {REQUIRED_AMOUNT}đ</button></form>"
+                    f"<form method='POST' action='/simulate-pay' style='display:inline'>"
+                    f"<input type='hidden' name='order_code' value='{o['order_code']}'/>"
+                    f"<button type='submit'>Giả lập nhận {REQUIRED_AMOUNT}đ</button></form>"
                     if o["status"] != "PAID"
                     else "Đã mở khóa"
                 )
@@ -242,6 +323,7 @@ class Handler(BaseHTTPRequestHandler):
                 for l in logs
             )
 
+            db_badge = "PostgreSQL" if USE_POSTGRES else "SQLite"
             html = f"""<!doctype html>
 <html lang="vi">
 <head>
@@ -258,7 +340,7 @@ code{{color:#67ddd0}}
 </style>
 </head>
 <body>
-  <h2>Smart File &amp; Asset Organizer — Webhook &amp; Order Console</h2>
+  <h2>Smart File &amp; Asset Organizer — Webhook &amp; Order Console ({db_badge})</h2>
   <div class="box">
     <p>Endpoint Webhook nhận thông báo chuyển khoản: <code>POST /webhook</code></p>
     <p>Endpoint Tool kiểm tra trạng thái đơn: <code>GET /check-order?code=SFO-XXXXXX</code></p>
@@ -304,7 +386,7 @@ code{{color:#67ddd0}}
             self._send_html(
                 200,
                 f"<p>Đã đánh dấu <b>{updated['order_code']}</b> = <b>PAID</b> ({amount:,}đ). "
-                f"<a href=\x27/admin\x27>Quay lại trang quản trị</a></p>",
+                f"<a href='/admin'>Quay lại trang quản trị</a></p>",
             )
             return
 
@@ -350,8 +432,8 @@ code{{color:#67ddd0}}
 def main() -> None:
     init_db()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
+    print(f"[SFO Webhook Backend] DB mode: {'PostgreSQL' if USE_POSTGRES else 'SQLite'}")
     print(f"[SFO Webhook Backend] Listening on http://{HOST}:{PORT}")
-    print(f"[SFO Webhook Backend] Admin/Test UI: http://127.0.0.1:{PORT}/admin")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
